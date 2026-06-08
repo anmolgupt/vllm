@@ -14,6 +14,7 @@ from vllm.config import (
 from vllm.config.vllm import VllmConfig
 from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.kernels.triton.qkv_padded_fp8_quant import (
+    quantize_fp8_pad_head_dim_triton,
     quantize_fp8_maybe_pad_head_dim,
 )
 from vllm.logger import init_logger
@@ -23,6 +24,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     GroupShape,
     get_fp8_min_max,
 )
+from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.utils.flashinfer import (
     is_flashinfer_cudnn_fp8_prefill_attn_supported,
 )
@@ -103,6 +105,137 @@ def bucket_flashinfer_batch_size(batch_size: int) -> int:
         (b for b in FLASHINFER_BATCH_BUCKETS if b >= batch_size),
         round_up(batch_size, FLASHINFER_BATCH_BUCKETS[0]),
     )
+
+
+def fp8_encoder_only_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    q_scale: torch.Tensor,
+    k_scale: torch.Tensor,
+    v_scale: torch.Tensor,
+    softmax_scale: float,
+    max_query_len: int,
+    num_actual_tokens: int,
+    num_heads: int,
+    num_kv_heads: int,
+    head_size: int,
+    skip_scale_q: bool,
+    skip_scale_k: bool,
+    skip_scale_v: bool,
+) -> torch.Tensor:
+    """Opaque FP8 encoder-only attention op for piecewise graph splitting.
+
+    The op owns FP8 Q/K/V quantization, cuDNN ragged metadata construction,
+    and the FlashInfer cuDNN prefill call. Keeping this as a registered
+    ``torch.ops.vllm`` op gives vLLM a concrete split point for piecewise CUDA
+    graphs instead of hiding the cuDNN call inside arbitrary Python.
+    """
+    from flashinfer.prefill import cudnn_batch_prefill_with_kv_cache
+
+    query = query[:num_actual_tokens].view(-1, num_heads, head_size)
+    key = key[:num_actual_tokens].view(-1, num_kv_heads, head_size)
+    value = value[:num_actual_tokens].view(-1, num_kv_heads, head_size)
+
+    # Do not instantiate QuantFP8 here. This function is registered as a
+    # torch custom op and may run outside ``set_current_vllm_config`` during
+    # compiled/piecewise execution. The Triton path is self-contained and also
+    # handles already-aligned head dimensions without extra padding.
+    q_fp8 = quantize_fp8_pad_head_dim_triton(
+        query,
+        q_scale,
+        skip_scale=skip_scale_q,
+    )
+    k_fp8 = quantize_fp8_pad_head_dim_triton(
+        key,
+        k_scale,
+        skip_scale=skip_scale_k,
+    )
+    v_fp8 = quantize_fp8_pad_head_dim_triton(
+        value,
+        v_scale,
+        skip_scale=skip_scale_v,
+    )
+    padded_head_size = q_fp8.shape[-1]
+
+    max_seqlen_bucketed = bucket_flashinfer_max_seqlen(int(max_query_len))
+
+    cu_tokens = query_start_loc.to(torch.int64)
+    seq_lens_t = (cu_tokens[1:] - cu_tokens[:-1]).to(torch.int32)
+    cu_tokens_padded = cu_tokens
+
+    batch_size = int(seq_lens_t.shape[0])
+    batch_size_bucketed = bucket_flashinfer_batch_size(batch_size)
+    pad = batch_size_bucketed - batch_size
+    if pad > 0:
+        device = query.device
+        zeros_pad = torch.zeros(pad, dtype=torch.int32, device=device)
+        last_token = cu_tokens[-1:].expand(pad)
+        seq_lens_t = torch.cat([seq_lens_t, zeros_pad], dim=0)
+        cu_tokens_padded = torch.cat([cu_tokens_padded, last_token], dim=0)
+
+    seq_lens_t = seq_lens_t.view(-1, 1, 1, 1)
+
+    q_stride = num_heads * padded_head_size
+    kv_stride = num_kv_heads * padded_head_size
+    batch_offsets_q = (cu_tokens_padded * q_stride).view(-1, 1, 1, 1)
+    batch_offsets_kv = (cu_tokens_padded * kv_stride).view(-1, 1, 1, 1)
+
+    output, _ = cudnn_batch_prefill_with_kv_cache(
+        q_fp8,
+        k_fp8,
+        v_fp8,
+        softmax_scale,
+        _get_flashinfer_workspace_buffer(),
+        max_token_per_sequence=max_seqlen_bucketed,
+        max_sequence_kv=max_seqlen_bucketed,
+        actual_seq_lens_q=seq_lens_t,
+        actual_seq_lens_kv=seq_lens_t,
+        causal=False,
+        return_lse=False,
+        batch_offsets_q=batch_offsets_q,
+        batch_offsets_k=batch_offsets_kv,
+        batch_offsets_v=batch_offsets_kv,
+        batch_offsets_o=batch_offsets_q,
+        q_scale=q_scale,
+        k_scale=k_scale,
+        v_scale=v_scale,
+        o_data_type=query.dtype,
+    )
+
+    if output.shape[-1] != head_size:
+        output = output[..., :head_size].contiguous()
+
+    return output.view(-1, num_heads * head_size)
+
+
+def fp8_encoder_only_attention_fake(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    q_scale: torch.Tensor,
+    k_scale: torch.Tensor,
+    v_scale: torch.Tensor,
+    softmax_scale: float,
+    max_query_len: int,
+    num_actual_tokens: int,
+    num_heads: int,
+    num_kv_heads: int,
+    head_size: int,
+    skip_scale_q: bool,
+    skip_scale_k: bool,
+    skip_scale_v: bool,
+) -> torch.Tensor:
+    return query.new_empty((num_actual_tokens, num_heads * head_size))
+
+
+direct_register_custom_op(
+    op_name="fp8_encoder_only_attention",
+    op_func=fp8_encoder_only_attention,
+    fake_impl=fp8_encoder_only_attention_fake,
+)
 
 
 @functools.cache
@@ -439,8 +572,6 @@ class EncoderOnlyAttention(Attention):
         ``cudnn_batch_prefill_with_kv_cache`` directly with FP8 Q/K/V.
         Mirrors :meth:`MMEncoderAttention._forward_flashinfer`.
         """
-        from flashinfer.prefill import cudnn_batch_prefill_with_kv_cache
-
         forward_context: ForwardContext = get_forward_context()
         attn_metadata_raw = forward_context.attn_metadata
         if isinstance(attn_metadata_raw, dict):
@@ -448,114 +579,57 @@ class EncoderOnlyAttention(Attention):
         else:
             attn_metadata = attn_metadata_raw
         if attn_metadata is None:
-            # Profiling run: return zeros without touching the kernel.
-            if output_shape is None:
-                num_tokens = query.shape[0]
-                output_shape = torch.Size(
-                    (num_tokens, self.num_heads * self.head_size)
-                )
-            return torch.zeros(
-                output_shape, dtype=self.dtype, device=query.device
+            # Profiling/dummy runs can arrive without attention metadata.
+            # Execute a real single-sequence FP8 attention op instead of
+            # returning zeros, otherwise piecewise CUDA graph setup can hide
+            # the attention kernel entirely.
+            num_actual_tokens = int(query.shape[0])
+            # Avoid torch.tensor([...], device="cuda") here: during CUDA graph
+            # capture that can lower to an unpinned CPU->GPU copy. Build the
+            # tiny metadata tensor directly on device instead.
+            query_start_loc = torch.empty(2, dtype=torch.int32, device=query.device)
+            query_start_loc[0] = 0
+            query_start_loc[1] = num_actual_tokens
+            max_query_len = num_actual_tokens
+        else:
+            num_actual_tokens = int(attn_metadata.num_actual_tokens)
+            query_start_loc = attn_metadata.query_start_loc
+            max_query_len = int(attn_metadata.max_query_len)
+
+        if self.fp8_enabled and self._fp8_dynamic_scale and attn_metadata is not None:
+            query_for_scale = query[:num_actual_tokens].view(
+                -1, self.num_heads, self.head_size
+            )
+            key_for_scale = key[:num_actual_tokens].view(
+                -1, self.num_kv_heads, self.head_size
+            )
+            value_for_scale = value[:num_actual_tokens].view(
+                -1, self.num_kv_heads, self.head_size
+            )
+            self._record_amax_and_update_scales(
+                query_for_scale,
+                key_for_scale,
+                value_for_scale,
             )
 
-        num_actual_tokens = attn_metadata.num_actual_tokens
-        query = query[:num_actual_tokens].view(-1, self.num_heads, self.head_size)
-        key = key[:num_actual_tokens].view(-1, self.num_kv_heads, self.head_size)
-        value = value[:num_actual_tokens].view(-1, self.num_kv_heads, self.head_size)
-
-        if self.fp8_enabled and self._fp8_dynamic_scale:
-            self._record_amax_and_update_scales(query, key, value)
-
-        # On-the-fly per-tensor FP8 quantization with optional head_dim padding.
-        assert self.fp8_quant is not None
-        q_fp8 = quantize_fp8_maybe_pad_head_dim(
+        return torch.ops.vllm.fp8_encoder_only_attention(
             query,
-            self._fp8_q_scale,
-            skip_scale=self.skip_scale_q,
-            fp8_quant=self.fp8_quant,
-        )
-        k_fp8 = quantize_fp8_maybe_pad_head_dim(
             key,
-            self._fp8_k_scale,
-            skip_scale=self.skip_scale_k,
-            fp8_quant=self.fp8_quant,
-        )
-        v_fp8 = quantize_fp8_maybe_pad_head_dim(
             value,
+            query_start_loc,
+            self._fp8_q_scale,
+            self._fp8_k_scale,
             self._fp8_v_scale,
-            skip_scale=self.skip_scale_v,
-            fp8_quant=self.fp8_quant,
-        )
-        padded_head_size = q_fp8.shape[-1]
-
-        # Build cuDNN inputs entirely on GPU to avoid per-layer GPU->CPU sync.
-        # ``attn_metadata.max_query_len`` is a Python int (set by the metadata
-        # builder), so the cuDNN graph-cache key is derived host-side.
-        max_seqlen_bucketed = bucket_flashinfer_max_seqlen(
-            int(attn_metadata.max_query_len)
-        )
-
-        # Per-sequence lengths and element offsets derived from
-        # ``query_start_loc`` (cumulative tokens). For encoder-only attention
-        # there's no KV cache so seq_len_q == seq_len_kv. All arithmetic
-        # stays on GPU. cuDNN takes sequence lengths shaped (B, 1, 1, 1)
-        # and ragged offsets shaped (B + 1, 1, 1, 1), matching the ViT
-        # FlashInfer wrapper's padded cumulative cu_seqlens contract.
-        cu_tokens = attn_metadata.query_start_loc.to(torch.int64)
-        seq_lens_t = (cu_tokens[1:] - cu_tokens[:-1]).to(torch.int32)
-        cu_tokens_padded = cu_tokens
-
-        # Pad to the next cuDNN batch bucket for graph caching, mirroring
-        # MM's ``add_padding_to_seqlens``.  Padded "sequences" have
-        # actual_seq_len=0 and reuse the trailing offset, so they contribute
-        # nothing to compute but keep the cuDNN graph key stable across
-        # nearby batch sizes.
-        batch_size = int(seq_lens_t.shape[0])
-        batch_size_bucketed = bucket_flashinfer_batch_size(batch_size)
-        pad = batch_size_bucketed - batch_size
-        if pad > 0:
-            device = query.device
-            zeros_pad = torch.zeros(pad, dtype=torch.int32, device=device)
-            last_token = cu_tokens[-1:].expand(pad)
-            seq_lens_t = torch.cat([seq_lens_t, zeros_pad], dim=0)
-            cu_tokens_padded = torch.cat([cu_tokens_padded, last_token], dim=0)
-
-        seq_lens_t = seq_lens_t.view(-1, 1, 1, 1)
-
-        # Q and O share stride ``num_heads * padded_head_size``;
-        # K and V share stride ``num_kv_heads * padded_head_size``.
-        q_stride = self.num_heads * padded_head_size
-        kv_stride = self.num_kv_heads * padded_head_size
-        batch_offsets_q = (cu_tokens_padded * q_stride).view(-1, 1, 1, 1)
-        batch_offsets_kv = (cu_tokens_padded * kv_stride).view(-1, 1, 1, 1)
-
-        output, _ = cudnn_batch_prefill_with_kv_cache(
-            q_fp8,
-            k_fp8,
-            v_fp8,
             self.impl.scale,
-            _get_flashinfer_workspace_buffer(),
-            max_token_per_sequence=max_seqlen_bucketed,
-            max_sequence_kv=max_seqlen_bucketed,
-            actual_seq_lens_q=seq_lens_t,
-            actual_seq_lens_kv=seq_lens_t,
-            causal=False,
-            return_lse=False,
-            batch_offsets_q=batch_offsets_q,
-            batch_offsets_k=batch_offsets_kv,
-            batch_offsets_v=batch_offsets_kv,
-            batch_offsets_o=batch_offsets_q,
-            q_scale=self._fp8_q_scale,
-            k_scale=self._fp8_k_scale,
-            v_scale=self._fp8_v_scale,
-            o_data_type=self.dtype,
+            max_query_len,
+            num_actual_tokens,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_size,
+            self.skip_scale_q,
+            self.skip_scale_k,
+            self.skip_scale_v,
         )
-
-        # cuDNN may return an output with padded head_dim. Slice back if so.
-        if output.shape[-1] != self.head_size:
-            output = output[..., : self.head_size].contiguous()
-
-        return output.view(-1, self.num_heads * self.head_size)
 
     def forward(
         self,
