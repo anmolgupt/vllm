@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import functools
 import json
+import os
 from copy import copy
 
 import torch
@@ -14,7 +15,6 @@ from vllm.config import (
 from vllm.config.vllm import VllmConfig
 from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.kernels.triton.qkv_padded_fp8_quant import (
-    quantize_fp8_pad_head_dim_triton,
     quantize_fp8_maybe_pad_head_dim,
 )
 from vllm.logger import init_logger
@@ -52,6 +52,34 @@ _FP8_AMAX_HISTORY_LEN = 16
 _fp8_scale_save_path: str | None = None
 _fp8_scale_save_margin: float = PoolerConfig.fp8_scale_save_margin
 _fp8_saved_scale_refs: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_logged_fp8_attn_shapes: set[tuple[int, int, int, int, int, int]] = set()
+_FP8_ATTN_METADATA_CACHE_KEY = "fp8_encoder_only_attention_metadata"
+
+
+def _load_bucket_list_from_env(env_name: str, default: list[int]) -> list[int]:
+    raw_value = os.environ.get(env_name)
+    if not raw_value:
+        return default
+    try:
+        buckets = sorted(
+            {int(value) for value in raw_value.replace(" ", "").split(",") if value}
+        )
+    except ValueError:
+        logger.warning(
+            "Ignoring invalid %s=%r; expected comma-separated integers",
+            env_name,
+            raw_value,
+        )
+        return default
+    if not buckets or any(bucket <= 0 for bucket in buckets):
+        logger.warning(
+            "Ignoring invalid %s=%r; buckets must be positive integers",
+            env_name,
+            raw_value,
+        )
+        return default
+    logger.info("Using %s=%s", env_name, buckets)
+    return buckets
 
 # Batch buckets for cuDNN graph caching.
 # Graphs use batch size and max sequence length as cache key.
@@ -65,16 +93,27 @@ _fp8_saved_scale_refs: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 # graph support in the future.
 # TODO: Remove buckets after issue #34763
 # (cuda graph support) is addressed.
-FLASHINFER_BATCH_BUCKETS = [8, 16, 32, 64]
-FLASHINFER_MAX_SEQLEN_BUCKETS = [
+FLASHINFER_BATCH_BUCKETS = _load_bucket_list_from_env(
+    "VLLM_FP8_ENCODER_ATTN_BATCH_BUCKETS",
+    [8, 16, 32, 64],
+)
+FLASHINFER_MAX_SEQLEN_BUCKETS = _load_bucket_list_from_env(
+    "VLLM_FP8_ENCODER_ATTN_MAX_SEQLEN_BUCKETS",
+    [
+    128,
+    256,
+    1 * 512,
     1 * 1024,
+    1 * 1280,
+    1 * 1536,
     2 * 1024,
     4 * 1024,
     8 * 1024,
     16 * 1024,
     32 * 1024,
     64 * 1024,
-]
+    ],
+)
 
 FLASHINFER_CUDNN_WORKSPACE_SIZE_BYTES = 128 * 1024 * 1024
 _flashinfer_workspace_buffer: torch.Tensor | None = None
@@ -101,87 +140,188 @@ def bucket_flashinfer_max_seqlen(
 
 
 def bucket_flashinfer_batch_size(batch_size: int) -> int:
-    return next(
-        (b for b in FLASHINFER_BATCH_BUCKETS if b >= batch_size),
-        round_up(batch_size, FLASHINFER_BATCH_BUCKETS[0]),
+    # Batch-size padding was empirically a net loss for the pooler workloads
+    # we measured: the cuDNN graph cache amortizes across the small set of
+    # distinct real batch sizes, while the extra zero-length rows just cost
+    # host-side metadata work. The bucket list above is kept for the env
+    # override path in case someone wants to re-enable padding.
+    return batch_size
+    # return next(
+    #     (b for b in FLASHINFER_BATCH_BUCKETS if b >= batch_size),
+    #     round_up(batch_size, FLASHINFER_BATCH_BUCKETS[0]),
+    # )
+
+
+def _is_torch_compiling() -> bool:
+    compiler = getattr(torch, "compiler", None)
+    is_compiling = getattr(compiler, "is_compiling", None)
+    if is_compiling is not None:
+        return bool(is_compiling())
+    return False
+
+
+def _fp8_encoder_attn_debug_enabled() -> bool:
+    value = os.environ.get("VLLM_FP8_ENCODER_ATTN_DEBUG", "")
+    return value.lower() in {"1", "true", "yes", "on"}
+
+
+def _log_fp8_attention_shape_once(
+    batch_size: int,
+    batch_size_bucketed: int,
+    max_query_len: int,
+    max_seqlen_bucketed: int,
+    num_actual_tokens: int,
+    head_size: int,
+) -> None:
+    # Dynamo refuses to trace ``logging.Logger`` methods and the debug log
+    # is not useful inside a compiled graph anyway (it would fire at most
+    # once per compile, not per real forward). ``torch.compiler.is_compiling``
+    # constant-folds to True under AOT/JIT capture, so this branch is pruned
+    # from the captured graph entirely.
+    if _is_torch_compiling():
+        return
+    if not _fp8_encoder_attn_debug_enabled():
+        return
+
+    key = (
+        batch_size,
+        batch_size_bucketed,
+        max_query_len,
+        max_seqlen_bucketed,
+        num_actual_tokens,
+        head_size,
+    )
+    if key in _logged_fp8_attn_shapes:
+        return
+    _logged_fp8_attn_shapes.add(key)
+    logger.info(
+        "FP8 encoder attention shape: batch_size=%d batch_size_bucketed=%d "
+        "max_query_len=%d max_seqlen_bucketed=%d num_actual_tokens=%d "
+        "head_size=%d",
+        batch_size,
+        batch_size_bucketed,
+        max_query_len,
+        max_seqlen_bucketed,
+        num_actual_tokens,
+        head_size,
     )
 
 
-def fp8_encoder_only_attention(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
+def _build_fp8_attention_metadata(
     query_start_loc: torch.Tensor,
-    q_scale: torch.Tensor,
-    k_scale: torch.Tensor,
-    v_scale: torch.Tensor,
-    softmax_scale: float,
     max_query_len: int,
-    num_actual_tokens: int,
     num_heads: int,
     num_kv_heads: int,
-    head_size: int,
-    skip_scale_q: bool,
-    skip_scale_k: bool,
-    skip_scale_v: bool,
-) -> torch.Tensor:
-    """Opaque FP8 encoder-only attention op for piecewise graph splitting.
-
-    The op owns FP8 Q/K/V quantization, cuDNN ragged metadata construction,
-    and the FlashInfer cuDNN prefill call. Keeping this as a registered
-    ``torch.ops.vllm`` op gives vLLM a concrete split point for piecewise CUDA
-    graphs instead of hiding the cuDNN call inside arbitrary Python.
-    """
-    from flashinfer.prefill import cudnn_batch_prefill_with_kv_cache
-
-    query = query[:num_actual_tokens].view(-1, num_heads, head_size)
-    key = key[:num_actual_tokens].view(-1, num_kv_heads, head_size)
-    value = value[:num_actual_tokens].view(-1, num_kv_heads, head_size)
-
-    # Do not instantiate QuantFP8 here. This function is registered as a
-    # torch custom op and may run outside ``set_current_vllm_config`` during
-    # compiled/piecewise execution. The Triton path is self-contained and also
-    # handles already-aligned head dimensions without extra padding.
-    q_fp8 = quantize_fp8_pad_head_dim_triton(
-        query,
-        q_scale,
-        skip_scale=skip_scale_q,
-    )
-    k_fp8 = quantize_fp8_pad_head_dim_triton(
-        key,
-        k_scale,
-        skip_scale=skip_scale_k,
-    )
-    v_fp8 = quantize_fp8_pad_head_dim_triton(
-        value,
-        v_scale,
-        skip_scale=skip_scale_v,
-    )
-    padded_head_size = q_fp8.shape[-1]
-
+    padded_head_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int, int]:
     max_seqlen_bucketed = bucket_flashinfer_max_seqlen(int(max_query_len))
-
     cu_tokens = query_start_loc.to(torch.int64)
-    seq_lens_t = (cu_tokens[1:] - cu_tokens[:-1]).to(torch.int32)
+    seq_lens_flat = (cu_tokens[1:] - cu_tokens[:-1]).to(torch.int32)
     cu_tokens_padded = cu_tokens
 
-    batch_size = int(seq_lens_t.shape[0])
+    batch_size = int(seq_lens_flat.shape[0])
     batch_size_bucketed = bucket_flashinfer_batch_size(batch_size)
     pad = batch_size_bucketed - batch_size
     if pad > 0:
-        device = query.device
+        device = query_start_loc.device
         zeros_pad = torch.zeros(pad, dtype=torch.int32, device=device)
         last_token = cu_tokens[-1:].expand(pad)
-        seq_lens_t = torch.cat([seq_lens_t, zeros_pad], dim=0)
+        seq_lens_flat = torch.cat([seq_lens_flat, zeros_pad], dim=0)
         cu_tokens_padded = torch.cat([cu_tokens_padded, last_token], dim=0)
 
-    seq_lens_t = seq_lens_t.view(-1, 1, 1, 1)
-
+    seq_lens_t = seq_lens_flat.view(-1, 1, 1, 1)
     q_stride = num_heads * padded_head_size
     kv_stride = num_kv_heads * padded_head_size
     batch_offsets_q = (cu_tokens_padded * q_stride).view(-1, 1, 1, 1)
     batch_offsets_kv = (cu_tokens_padded * kv_stride).view(-1, 1, 1, 1)
 
+    return (
+        seq_lens_t,
+        batch_offsets_q,
+        batch_offsets_kv,
+        batch_size,
+        batch_size_bucketed,
+        max_seqlen_bucketed,
+    )
+
+
+def _get_or_create_fp8_attention_metadata(
+    forward_context: ForwardContext,
+    query_start_loc: torch.Tensor,
+    max_query_len: int,
+    num_actual_tokens: int,
+    num_heads: int,
+    num_kv_heads: int,
+    padded_head_size: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, int, int]:
+    # Under Dynamo / AOT capture, building a Python-side cache key from
+    # ``query_start_loc.shape`` or any ``int(...)`` cast of a symbolic
+    # dimension forces specialization (ConstraintViolationError on the
+    # dynamic seqlen dim). Skip the cache during tracing and build the
+    # metadata directly. The compiled graph still reuses its captured
+    # tensors across replays, and the cache only helps in eager.
+    if _is_torch_compiling():
+        return _build_fp8_attention_metadata(
+            query_start_loc,
+            max_query_len,
+            num_heads,
+            num_kv_heads,
+            padded_head_size,
+        )
+
+    cache = forward_context.additional_kwargs.setdefault(
+        _FP8_ATTN_METADATA_CACHE_KEY, {}
+    )
+    cache_key = (
+        str(query_start_loc.device),
+        query_start_loc.data_ptr(),
+        int(max_query_len),
+        int(num_actual_tokens),
+        tuple(query_start_loc.shape),
+        int(num_heads),
+        int(num_kv_heads),
+        int(padded_head_size),
+    )
+    if cache_key in cache:
+        return cache[cache_key]
+
+    metadata = _build_fp8_attention_metadata(
+        query_start_loc,
+        max_query_len,
+        num_heads,
+        num_kv_heads,
+        padded_head_size,
+    )
+    cache[cache_key] = metadata
+    return metadata
+
+
+def fp8_encoder_only_attention(
+    q_fp8: torch.Tensor,
+    k_fp8: torch.Tensor,
+    v_fp8: torch.Tensor,
+    output_dtype_ref: torch.Tensor,
+    seq_lens_t: torch.Tensor,
+    batch_offsets_q: torch.Tensor,
+    batch_offsets_kv: torch.Tensor,
+    q_scale: torch.Tensor,
+    k_scale: torch.Tensor,
+    v_scale: torch.Tensor,
+    softmax_scale: float,
+    max_seqlen_bucketed: int,
+    num_actual_tokens: int,
+    num_heads: int,
+    num_kv_heads: int,
+    head_size: int,
+) -> torch.Tensor:
+    """Opaque FP8 encoder-only attention op for piecewise graph splitting.
+
+    The op owns the FlashInfer cuDNN prefill call. Ragged metadata is
+    precomputed once per forward context and reused across layers.
+    """
+    from flashinfer.prefill import cudnn_batch_prefill_with_kv_cache
+
+    padded_head_size = q_fp8.shape[-1]
     output, _ = cudnn_batch_prefill_with_kv_cache(
         q_fp8,
         k_fp8,
@@ -201,7 +341,7 @@ def fp8_encoder_only_attention(
         q_scale=q_scale,
         k_scale=k_scale,
         v_scale=v_scale,
-        o_data_type=query.dtype,
+        o_data_type=output_dtype_ref.dtype,
     )
 
     if output.shape[-1] != head_size:
@@ -211,24 +351,24 @@ def fp8_encoder_only_attention(
 
 
 def fp8_encoder_only_attention_fake(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    query_start_loc: torch.Tensor,
+    q_fp8: torch.Tensor,
+    k_fp8: torch.Tensor,
+    v_fp8: torch.Tensor,
+    output_dtype_ref: torch.Tensor,
+    seq_lens_t: torch.Tensor,
+    batch_offsets_q: torch.Tensor,
+    batch_offsets_kv: torch.Tensor,
     q_scale: torch.Tensor,
     k_scale: torch.Tensor,
     v_scale: torch.Tensor,
     softmax_scale: float,
-    max_query_len: int,
+    max_seqlen_bucketed: int,
     num_actual_tokens: int,
     num_heads: int,
     num_kv_heads: int,
     head_size: int,
-    skip_scale_q: bool,
-    skip_scale_k: bool,
-    skip_scale_v: bool,
 ) -> torch.Tensor:
-    return query.new_empty((num_actual_tokens, num_heads * head_size))
+    return output_dtype_ref.new_empty((num_actual_tokens, num_heads * head_size))
 
 
 direct_register_custom_op(
@@ -596,39 +736,84 @@ class EncoderOnlyAttention(Attention):
             query_start_loc = attn_metadata.query_start_loc
             max_query_len = int(attn_metadata.max_query_len)
 
+        query_view = query[:num_actual_tokens].view(
+            -1, self.num_heads, self.head_size
+        )
+        key_view = key[:num_actual_tokens].view(
+            -1, self.num_kv_heads, self.head_size
+        )
+        value_view = value[:num_actual_tokens].view(
+            -1, self.num_kv_heads, self.head_size
+        )
+
         if self.fp8_enabled and self._fp8_dynamic_scale and attn_metadata is not None:
-            query_for_scale = query[:num_actual_tokens].view(
-                -1, self.num_heads, self.head_size
-            )
-            key_for_scale = key[:num_actual_tokens].view(
-                -1, self.num_kv_heads, self.head_size
-            )
-            value_for_scale = value[:num_actual_tokens].view(
-                -1, self.num_kv_heads, self.head_size
-            )
             self._record_amax_and_update_scales(
-                query_for_scale,
-                key_for_scale,
-                value_for_scale,
+                query_view,
+                key_view,
+                value_view,
             )
 
-        return torch.ops.vllm.fp8_encoder_only_attention(
-            query,
-            key,
-            value,
-            query_start_loc,
+        assert self.fp8_quant is not None
+        q_fp8 = quantize_fp8_maybe_pad_head_dim(
+            query_view,
             self._fp8_q_scale,
+            fp8_quant=self.fp8_quant,
+            skip_scale=self.skip_scale_q,
+        )
+        k_fp8 = quantize_fp8_maybe_pad_head_dim(
+            key_view,
             self._fp8_k_scale,
+            fp8_quant=self.fp8_quant,
+            skip_scale=self.skip_scale_k,
+        )
+        v_fp8 = quantize_fp8_maybe_pad_head_dim(
+            value_view,
             self._fp8_v_scale,
-            self.impl.scale,
+            fp8_quant=self.fp8_quant,
+            skip_scale=self.skip_scale_v,
+        )
+        (
+            seq_lens_t,
+            batch_offsets_q,
+            batch_offsets_kv,
+            batch_size,
+            batch_size_bucketed,
+            max_seqlen_bucketed,
+        ) = _get_or_create_fp8_attention_metadata(
+            forward_context,
+            query_start_loc,
             max_query_len,
             num_actual_tokens,
             self.num_heads,
             self.num_kv_heads,
+            q_fp8.shape[-1],
+        )
+        _log_fp8_attention_shape_once(
+            batch_size,
+            batch_size_bucketed,
+            max_query_len,
+            max_seqlen_bucketed,
+            num_actual_tokens,
             self.head_size,
-            self.skip_scale_q,
-            self.skip_scale_k,
-            self.skip_scale_v,
+        )
+
+        return torch.ops.vllm.fp8_encoder_only_attention(
+            q_fp8,
+            k_fp8,
+            v_fp8,
+            query,
+            seq_lens_t,
+            batch_offsets_q,
+            batch_offsets_kv,
+            self._fp8_q_scale,
+            self._fp8_k_scale,
+            self._fp8_v_scale,
+            self.impl.scale,
+            max_seqlen_bucketed,
+            num_actual_tokens,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_size,
         )
 
     def forward(
